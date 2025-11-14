@@ -61,6 +61,9 @@ export default function LaunchScreen() {
   const [timeLeft, setTimeLeft] = useState(null);
   const [missionId, setMissionId] = useState(null);
 
+  // new: returning state to avoid double presses
+  const [isReturning, setIsReturning] = useState(false);
+
   // drone
   const [dronePos, setDronePos] = useState(null);
   const circlePointsRef = useRef([]);
@@ -273,8 +276,21 @@ export default function LaunchScreen() {
   };
 
   const returnDrone = async () => {
-    try { await axios.post(`${BACKEND}/return`, { reason: "manual" }); } catch {}
-    await handleCompleteMission();
+    if (isReturning) return; // prevent double press
+    setIsReturning(true);
+
+    // fire-and-forget backend call so UI doesn't hang if backend is slow/offline
+    axios.post(`${BACKEND}/return`, { reason: "manual" })
+      .catch((e) => {
+        console.warn("Return API call failed (non-blocking):", e.message || e);
+      });
+
+    // perform local completion flow (visual return + history emit)
+    try {
+      await handleCompleteMission();
+    } finally {
+      setIsReturning(false);
+    }
   };
 
   const formatTime = s => s == null ? "--:--" : `${Math.floor(s/60)}:${String(s%60).padStart(2,"0")}`;
@@ -385,8 +401,20 @@ export default function LaunchScreen() {
         ) : (
           <View style={styles.returnBar}>
             <Text style={styles.timeText}>Time Left: {formatTime(timeLeft)}</Text>
-            <TouchableOpacity onPress={returnDrone} style={styles.returnButton}>
-              <Text style={styles.returnText}>Return Drone</Text>
+
+            <TouchableOpacity
+              onPress={returnDrone}
+              style={[styles.returnButton, isReturning ? { opacity: 0.7 } : {}]}
+              disabled={isReturning}
+            >
+              {isReturning ? (
+                <View style={{ flexDirection: "row", alignItems: "center" }}>
+                  <ActivityIndicator size="small" color="#fff" style={{ marginRight: 8 }} />
+                  <Text style={styles.returnText}>Returning...</Text>
+                </View>
+              ) : (
+                <Text style={styles.returnText}>Return Drone</Text>
+              )}
             </TouchableOpacity>
           </View>
         )}
