@@ -5,10 +5,11 @@ import MapView, { Marker, Circle } from "react-native-maps";
 import axios from "axios";
 import { io } from "socket.io-client";
 import { DeviceEventEmitter } from "react-native";
+import * as Location from "expo-location";
 
 const BACKEND = "http://172.16.38.9:3000";
 
-/** Helpers copied / adapted from LaunchScreen */
+/** Helpers */
 function metersToLatLonOffsets(radiusM, centerLat) {
   const dLat = radiusM / 111111.0;
   const dLonFactor = 111111.0 * Math.cos((centerLat * Math.PI) / 180.0);
@@ -30,85 +31,141 @@ function computeCirclePoints(center, radiusM, numPoints = 180) {
 }
 
 export default function ExploreScreen() {
-  const [activeMission, setActiveMission] = useState(null); // latest active mission object
+  const [activeMission, setActiveMission] = useState(null);
   const socketRef = useRef(null);
 
-  // visual orbit state
+  // visual orbit
   const [dronePos, setDronePos] = useState(null);
   const circlePointsRef = useRef([]);
   const orbitIdxRef = useRef(0);
   const orbitIntervalRef = useRef(null);
 
-  // Map camera region
+  // controlled map region
   const [region, setRegion] = useState(null);
+  const mapRef = useRef(null);
+
+  // safe numeric coercion
+  const toNum = (v, fallback = null) => {
+    if (v == null) return fallback;
+    const n = typeof v === "number" ? v : parseFloat(v);
+    return Number.isFinite(n) ? n : fallback;
+  };
 
   useEffect(() => {
-    // fetch latest mission from /history (the backend returns sorted list)
+    let mounted = true;
+
     const fetchLatest = async () => {
       try {
         const res = await axios.get(`${BACKEND}/history`);
+        console.log("LIVE: /history result length:", Array.isArray(res.data) ? res.data.length : typeof res.data);
+        if (!mounted) return;
         if (res.data && res.data.length > 0) {
           const latest = res.data[0];
-          setActiveMission(latest);
-          setRegion({ latitude: latest.lat, longitude: latest.lng });
-          startOrbitForMission(latest);
-        } else {
-          setActiveMission(null);
-          stopOrbit();
+          const lat = toNum(latest.lat, null);
+          const lng = toNum(latest.lng, null);
+          console.log("LIVE: mission coords from backend", { lat: latest.lat, lng: latest.lng, parsed: { lat, lng } });
+          if (lat != null && lng != null) {
+            const m = { ...latest, lat, lng, radius: toNum(latest.radius, 60) };
+            setActiveMission(m);
+            setRegion({ latitude: lat, longitude: lng, latitudeDelta: 0.01, longitudeDelta: 0.01 });
+            startOrbitForMission(m);
+            return;
+          } else {
+            console.warn("LIVE: latest mission missing valid lat/lng");
+          }
         }
+
+        // fallback -> device location so map is never empty
+        const { status } = await Location.requestForegroundPermissionsAsync();
+        if (status !== "granted") {
+          console.warn("LIVE: location permission not granted");
+          return;
+        }
+        const pos = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+        if (!mounted) return;
+        const loc = { latitude: pos.coords.latitude, longitude: pos.coords.longitude };
+        console.log("LIVE: fallback device location", loc);
+        setRegion({ ...loc, latitudeDelta: 0.02, longitudeDelta: 0.02 });
       } catch (e) {
-        console.warn("fetchLatest error", e);
+        console.warn("LIVE: fetchLatest error", e);
+        // best-effort fallback to device location
+        try {
+          const pos = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+          if (!mounted) return;
+          setRegion({ latitude: pos.coords.latitude, longitude: pos.coords.longitude, latitudeDelta: 0.02, longitudeDelta: 0.02 });
+        } catch (err) {
+          console.warn("LIVE: location fallback failed", err);
+        }
       }
     };
 
     fetchLatest();
 
-    // socket: update live view when backend emits launch/complete
+    // sockets
     socketRef.current = io(BACKEND, { transports: ["websocket"] });
 
-    socketRef.current.on("connect_error", (err) => {
-      // silent catch
-      // console.warn("socket connect_error", err);
-    });
-
     socketRef.current.on("launch", (mission) => {
-      // mission started
-      setActiveMission(mission);
-      setRegion({ latitude: mission.lat, longitude: mission.lng });
-      startOrbitForMission(mission);
+      const lat = toNum(mission.lat, null);
+      const lng = toNum(mission.lng, null);
+      console.log("LIVE socket launch event", mission);
+      if (lat == null || lng == null) {
+        console.warn("LIVE: launch event missing lat/lng");
+        return;
+      }
+      const m = { ...mission, lat, lng, radius: toNum(mission.radius, 60) };
+      setActiveMission(m);
+      setRegion({ latitude: lat, longitude: lng, latitudeDelta: 0.01, longitudeDelta: 0.01 });
+      startOrbitForMission(m);
     });
 
     socketRef.current.on("complete", (mission) => {
-      // mission completed -> we still show it as last patrol but stop orbit (or you may keep showing)
-      setActiveMission(mission);
-      setRegion({ latitude: mission.lat, longitude: mission.lng });
-      // stop orbit after completion since patrol ended
+      const lat = toNum(mission.lat, null) ?? toNum(mission.endLat, null);
+      const lng = toNum(mission.lng, null) ?? toNum(mission.endLng, null);
+      console.log("LIVE socket complete event", { raw: mission, parsed: { lat, lng } });
+      const m = { ...mission, lat, lng, radius: toNum(mission.radius, 60) };
+      setActiveMission(m);
+      if (lat != null && lng != null) setRegion({ latitude: lat, longitude: lng, latitudeDelta: 0.01, longitudeDelta: 0.01 });
       stopOrbit();
-      // keep final drone position at center
-      setDronePos({ latitude: mission.endLat ?? mission.lat, longitude: mission.endLng ?? mission.lng });
+      if (lat != null && lng != null) setDronePos({ latitude: mission.endLat ?? mission.lat, longitude: mission.endLng ?? mission.lng });
     });
 
-    // local immediate updates when user returns drone
     const localListener = (mission) => {
-      setActiveMission(mission);
-      setRegion({ latitude: mission.lat, longitude: mission.lng });
-      // stop orbit as mission returned
+      const lat = toNum(mission.lat, null);
+      const lng = toNum(mission.lng, null);
+      console.log("LIVE local missionReturned event", mission);
+      if (lat == null || lng == null) return;
+      const m = { ...mission, lat, lng, radius: toNum(mission.radius, 60) };
+      setActiveMission(m);
+      setRegion({ latitude: lat, longitude: lng, latitudeDelta: 0.01, longitudeDelta: 0.01 });
       stopOrbit();
       setDronePos({ latitude: mission.endLat ?? mission.lat, longitude: mission.endLng ?? mission.lng });
     };
     DeviceEventEmitter.addListener("missionReturned", localListener);
 
     return () => {
+      mounted = false;
       if (socketRef.current) socketRef.current.disconnect();
       DeviceEventEmitter.removeListener("missionReturned", localListener);
       stopOrbit();
     };
   }, []);
 
+  // animate map when region changes
+  useEffect(() => {
+    if (!region || !mapRef.current) return;
+    // small delay to ensure map is ready
+    try {
+      mapRef.current.animateToRegion(region, 600);
+      console.log("LIVE: animateToRegion called", region);
+    } catch (e) {
+      console.warn("LIVE: animateToRegion failed", e);
+    }
+  }, [region]);
+
   // Orbit helpers
   const startOrbitForMission = (mission) => {
     stopOrbit();
-    if (!mission || !mission.lat || !mission.lng) return;
+    if (!mission || mission.lat == null || mission.lng == null) return;
     const center = { latitude: mission.lat, longitude: mission.lng };
     const radiusMeters = parseFloat(mission.radius) || 60;
     const pts = computeCirclePoints(center, radiusMeters, 180);
@@ -116,9 +173,8 @@ export default function ExploreScreen() {
     orbitIdxRef.current = 0;
     if (pts.length > 0) setDronePos(pts[0]);
 
-    // orbit period (seconds) — you can change speed here
     const periodSec = 30;
-    const tickMs = Math.floor((periodSec * 1000) / pts.length);
+    const tickMs = Math.max(20, Math.floor((periodSec * 1000) / pts.length));
     orbitIntervalRef.current = setInterval(() => {
       orbitIdxRef.current = (orbitIdxRef.current + 1) % circlePointsRef.current.length;
       setDronePos(circlePointsRef.current[orbitIdxRef.current]);
@@ -132,30 +188,21 @@ export default function ExploreScreen() {
     }
   };
 
-  // live feed: if mission.liveFeedUrl provided, prefer it (HLS/MJPEG etc).
-  // For HLS you'd typically use a native video player. For simplicity, if it's an image or MJPEG URL it will display.
   const renderFeed = () => {
     const url = activeMission?.liveFeedUrl;
     if (url) {
-      // If it's an HLS stream you may want to use expo-av or a WebView; keep simple: show Image if it is an MJPEG/info URL
-      // If you have an HLS stream, replace this <Image> with Video (expo-av) and set source={{ uri: url }}
       return (
-        <Image
-          source={{ uri: url }}
-          style={styles.feed}
-          resizeMode="cover"
-          onError={() => {/* fail silently - fallback below */}}
-        />
+        <Image source={{ uri: url }} style={styles.feed} resizeMode="cover" />
       );
     }
-
-    // fallback placeholder image (static)
     return (
-      <Image
-        source={{ uri: "https://i.ibb.co/Y2kRz5S/sample-crowd.jpg" }}
-        style={styles.feed}
-        resizeMode="cover"
-      />
+      <View style={{ width: "100%", height: 180 }}>
+        <Image source={{ uri: "https://i.ibb.co/2d4k7qR/live-placeholder.jpg" }} style={styles.feed} resizeMode="cover" />
+        <View style={styles.feedOverlay}>
+          <Text style={styles.cameraIcon}>📸</Text>
+          <Text style={styles.overlayText}>Live Feed</Text>
+        </View>
+      </View>
     );
   };
 
@@ -163,7 +210,6 @@ export default function ExploreScreen() {
     <View style={styles.container}>
       <Text style={styles.header}>🔴 Live Surveillance</Text>
 
-      {/* Live feed */}
       <View style={styles.feedContainer}>
         {renderFeed()}
         <Text style={styles.feedCaption}>
@@ -171,13 +217,12 @@ export default function ExploreScreen() {
         </Text>
       </View>
 
-      {/* Current patrol region info */}
       <View style={styles.card}>
         <Text style={styles.cardTitle}>📍 Current Patrolling Region</Text>
         {activeMission ? (
           <>
             <Text style={styles.coord}>
-              Lat: {activeMission.lat.toFixed(4)} | Lng: {activeMission.lng.toFixed(4)}
+              Lat: {Number(activeMission.lat).toFixed(4)} | Lng: {Number(activeMission.lng).toFixed(4)}
             </Text>
             <Text style={{ marginTop: 6 }}>Radius: {activeMission.radius ?? "—"} meters</Text>
             <Text style={{ marginTop: 4 }}>Status: {activeMission.endTime ? "Completed" : "Active"}</Text>
@@ -187,24 +232,18 @@ export default function ExploreScreen() {
         )}
       </View>
 
-      {/* Mini map showing circle and drone */}
       <View style={styles.mapBox}>
         {region ? (
           <MapView
+            ref={mapRef}
             style={styles.map}
-            initialRegion={{
-              latitude: region.latitude,
-              longitude: region.longitude,
-              latitudeDelta: 0.01,
-              longitudeDelta: 0.01,
-            }}
+            region={region}
             showsUserLocation
+            showsMyLocationButton
           >
-            {/* center pin */}
-            <Marker coordinate={region} pinColor="red" />
+            <Marker coordinate={{ latitude: region.latitude, longitude: region.longitude }} pinColor="red" />
 
-            {/* circle of patrol */}
-            {activeMission && (
+            {activeMission && activeMission.lat != null && activeMission.lng != null && (
               <Circle
                 center={{ latitude: activeMission.lat, longitude: activeMission.lng }}
                 radius={parseFloat(activeMission.radius) || 60}
@@ -214,7 +253,6 @@ export default function ExploreScreen() {
               />
             )}
 
-            {/* drone visual marker */}
             {dronePos && (
               <Marker coordinate={dronePos} anchor={{ x: 0.5, y: 0.5 }}>
                 <Image source={require("../assets/images/drone.png")} style={{ width: 28, height: 28 }} />
@@ -223,7 +261,7 @@ export default function ExploreScreen() {
           </MapView>
         ) : (
           <View style={styles.noMap}>
-            <Text style={{ color: "#666" }}>Map will appear when a mission is active</Text>
+            <Text style={{ color: "#666" }}>Loading map... (grant location permission if asked)</Text>
           </View>
         )}
       </View>
@@ -243,6 +281,15 @@ const styles = StyleSheet.create({
     backgroundColor: "#f9f9f9",
   },
   feed: { width: "100%", height: 180, resizeMode: "cover" },
+  feedOverlay: {
+    position: "absolute",
+    left: 0, right: 0, top: 0, bottom: 0,
+    backgroundColor: "rgba(0,0,0,0.25)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  cameraIcon: { fontSize: 36, color: "#fff", marginBottom: 6 },
+  overlayText: { color: "#fff", fontWeight: "700", fontSize: 16 },
   feedCaption: {
     textAlign: "center",
     padding: 6,
